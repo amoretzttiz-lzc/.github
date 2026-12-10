@@ -5,12 +5,19 @@ on:
     # 每日错峰自动同步组织应用目录（UTC 05:30 / 北京时间 13:30）
     - cron: "30 5 * * *"
   workflow_dispatch:
+    inputs:
+      test-alert:
+        description: "发送一条 Telegram 告警通道测试消息（仅测试通知，不改动目录）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
 
 jobs:
   update:
+    if: ${{ !inputs.test-alert }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,3 +44,35 @@ jobs:
           else
             echo "No changes to commit."
           fi
+
+  notify-failure:
+    needs: update
+    if: ${{ always() && (needs.update.result == 'failure' || inputs.test-alert) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Send Telegram alert
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          IS_TEST: ${{ inputs.test-alert && 'true' || 'false' }}
+        run: |
+          if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "Telegram alert secrets not configured, skipping."
+            exit 0
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if [ "$IS_TEST" = "true" ]; then
+            MSG=$(printf '✅ LazyCat CI 告警通道自检通过\n\n仓库：%s\n工作流：%s\n触发：%s\n日志：%s' \
+              "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW" "$GITHUB_EVENT_NAME" "$RUN_URL")
+          else
+            MSG=$(printf '🚨 LazyCat CI 组织目录更新失败\n\n仓库：%s\n工作流：%s\n触发：%s\n分支：%s\n日志：%s' \
+              "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW" "$GITHUB_EVENT_NAME" "$GITHUB_REF_NAME" "$RUN_URL")
+          fi
+          printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_BOT_TOKEN" | \
+            curl -fsS --retry 3 --retry-delay 2 -K - \
+              -X POST \
+              -d "chat_id=${TG_CHAT_ID}" \
+              -d "disable_web_page_preview=true" \
+              --data-urlencode "text=${MSG}" >/dev/null
