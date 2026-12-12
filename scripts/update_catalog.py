@@ -23,6 +23,7 @@ KNOWN_INFO: dict[str, tuple[str, str]] = {
     "readeck-lazycat": ("Readeck", "开源稍后阅读与网页永久归档"),
     "ignis-lazycat": ("Ignis", "Obsidian 自托管 Web 工作台"),
     "dstatus-lazycat": ("DStatus", "服务器监控与运维面板（OCI 摘要锁定）"),
+    "bichon-lazycat": ("Bichon", "Rust 轻量级 IMAP 邮箱归档与全文检索"),
 }
 
 THEMES = {
