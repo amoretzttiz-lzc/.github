@@ -24,6 +24,7 @@ KNOWN_INFO: dict[str, tuple[str, str]] = {
     "ignis-lazycat": ("Ignis", "Obsidian 自托管 Web 工作台"),
     "dstatus-lazycat": ("DStatus", "服务器监控与运维面板（OCI 摘要锁定）"),
     "bichon-lazycat": ("Bichon", "Rust 轻量级 IMAP 邮箱归档与全文检索"),
+    "rsshub-lazycat": ("RSSHub", "万物皆可 RSS 订阅源生成器（内置 Redis 与 Browserless）"),
 }
 
 THEMES = {
