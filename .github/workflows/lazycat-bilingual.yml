@@ -99,12 +99,14 @@ jobs:
         run: |
           python3 - <<'PY'
           import datetime as dt
+          import html
           import json
           import os
           import pathlib
           import re
           import secrets
           import subprocess
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -207,15 +209,10 @@ jobs:
                   print(f"Note: could not load latest release for test-translate: {exc}")
 
           def clean_release_notes(text: str) -> str:
-              # Remove fenced code blocks (typically docker pull boilerplate)
               text = re.sub(r"```[\s\S]*?```", "", text)
-              # Drop trailing boilerplate sections like ## Images / ## New Contributors
               text = re.split(r"(?im)^##+\s*(?:Images|New Contributors|Docker|Installation)\b", text)[0]
-              # Drop HTML tags like <small>...</small>
               text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
-              # Convert markdown links [label](url) -> label (keep #PR or short refs readable)
               text = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", text)
-              # Strip bold/code markdown ticks for clean plain-text store display
               text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
               text = text.replace("`", "")
               lines = []
@@ -226,17 +223,15 @@ jobs:
                       if lines and lines[-1] != "":
                           lines.append("")
                       continue
-                  # Skip bare Full Changelog footer lines if followed by nothing useful
                   if stripped.startswith("Full Changelog:"):
                       continue
-                  # Normalize headings & bullets
                   if re.match(r"^#{1,6}\s+", stripped):
                       heading = re.sub(r"^#{1,6}\s+", "", stripped).strip()
                       if heading.lower() in ("highlights", "what's changed", "release note", "release notes"):
                           continue
                       if lines and lines[-1] != "":
                           lines.append("")
-                      lines.append(f"【{heading}】")
+                      lines.append(f"[{heading}]")
                   elif re.match(r"^\s*[-*•]\s+", line):
                       indent = "  " if len(line) - len(line.lstrip()) >= 2 else ""
                       item = re.sub(r"^\s*[-*•]\s+", "", line).strip()
@@ -244,9 +239,8 @@ jobs:
                   else:
                       lines.append(stripped)
               cleaned = "\n".join(lines).strip()
-              # Collapse excessive blank lines
               cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-              return cleaned[:5500]
+              return cleaned[:4500]
 
           def cjk_ratio(text: str) -> float:
               letters = re.findall(r"[A-Za-z\u4e00-\u9fff]", text)
@@ -255,63 +249,89 @@ jobs:
               cjk = sum(1 for ch in letters if "\u4e00" <= ch <= "\u9fff")
               return cjk / len(letters)
 
-          def gtx_translate_chunk(chunk: str, target_lang: str) -> str:
+          def split_into_max_chunks(text: str, max_len: int = 420) -> list[str]:
+              if len(text) <= max_len:
+                  return [text]
+              parts = re.split(r"(?<=[.!?。！？;；])\s+", text)
+              chunks: list[str] = []
+              cur = ""
+              for p in parts:
+                  if not p:
+                      continue
+                  if len(p) > max_len:
+                      if cur:
+                          chunks.append(cur)
+                          cur = ""
+                      for i in range(0, len(p), max_len):
+                          chunks.append(p[i:i + max_len])
+                  elif cur and len(cur) + 1 + len(p) > max_len:
+                      chunks.append(cur)
+                      cur = p
+                  else:
+                      cur = f"{cur} {p}".strip() if cur else p
+              if cur:
+                  chunks.append(cur)
+              return chunks
+
+          def mymemory_translate_segment(text: str, src_lang: str, tgt_lang: str) -> str:
+              translated_chunks = []
+              for chunk in split_into_max_chunks(text, 420):
+                  params = urllib.parse.urlencode({
+                      "q": chunk,
+                      "langpair": f"{src_lang}|{tgt_lang}",
+                  })
+                  url = f"https://api.mymemory.translated.net/get?{params}"
+                  req = urllib.request.Request(url, headers={"User-Agent": "amoretzttiz-lzc-bilingual/1.0"})
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                  status = int(data.get("responseStatus") or 0)
+                  out = html.unescape(str((data.get("responseData") or {}).get("translatedText") or "")).strip()
+                  if status != 200 or not out or "MYMEMORY WARNING:" in out.upper() or "QUERY LENGTH LIMIT" in out.upper():
+                      raise RuntimeError(f"MyMemory rejected (status={status}): {out[:160]}")
+                  translated_chunks.append(out)
+                  time.sleep(0.15)
+              return " ".join(translated_chunks).strip()
+
+          def gtx_translate_segment(text: str, tgt_lang: str) -> str:
               params = urllib.parse.urlencode({
                   "client": "gtx",
                   "sl": "auto",
-                  "tl": target_lang,
+                  "tl": tgt_lang,
                   "dt": "t",
-                  "q": chunk,
+                  "q": text,
               })
               url = f"https://translate.googleapis.com/translate_a/single?{params}"
-              req = urllib.request.Request(
-                  url,
-                  headers={"User-Agent": "Mozilla/5.0"},
-              )
+              req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
               with urllib.request.urlopen(req, timeout=20) as resp:
                   data = json.loads(resp.read().decode("utf-8"))
               return "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip()
 
-          def gtx_translate_multiline(text: str, target_lang: str) -> str:
-              # Translate in line-preserving batches (<= 1600 chars per request)
-              lines = text.splitlines()
-              out_lines: list[str] = []
-              batch: list[tuple[str, str]] = []
-              batch_len = 0
-
-              def flush_batch() -> None:
-                  nonlocal batch, batch_len
-                  if not batch:
-                      return
-                  joined = "\n".join(item[1] for item in batch)
-                  translated = gtx_translate_chunk(joined, target_lang)
-                  t_lines = translated.splitlines()
-                  if len(t_lines) == len(batch):
-                      for (prefix, _), t_line in zip(batch, t_lines):
-                          out_lines.append(f"{prefix}{t_line.strip()}")
-                  else:
-                      # Fallback: translate individually to keep bullet structure exact
-                      for prefix, body in batch:
-                          if not body:
+          def translate_multiline(text: str, src_lang: str, tgt_lang: str) -> tuple[str, str]:
+              # Try MyMemory first (friendly to GitHub Actions runners), then Google GTX fallback
+              for backend in ("mymemory", "gtx"):
+                  try:
+                      out_lines: list[str] = []
+                      for line in text.splitlines():
+                          if not line.strip():
                               out_lines.append("")
+                              continue
+                          m = re.match(r"^(\s*•\s+)(.*)$", line)
+                          prefix, body = (m.group(1), m.group(2).strip()) if m else ("", line.strip())
+                          if not body:
+                              out_lines.append(line)
+                              continue
+                          if backend == "mymemory":
+                              t_body = mymemory_translate_segment(body, src_lang, tgt_lang)
                           else:
-                              out_lines.append(f"{prefix}{gtx_translate_chunk(body, target_lang)}")
-                  batch = []
-                  batch_len = 0
-
-              for line in lines:
-                  if not line.strip():
-                      flush_batch()
-                      out_lines.append("")
-                      continue
-                  m = re.match(r"^(\s*•\s+)(.*)$", line)
-                  prefix, body = (m.group(1), m.group(2).strip()) if m else ("", line.strip())
-                  if batch and batch_len + len(body) + 1 > 1500:
-                      flush_batch()
-                  batch.append((prefix, body))
-                  batch_len += len(body) + 1
-              flush_batch()
-              return "\n".join(out_lines).strip()
+                              t_body = gtx_translate_segment(body, tgt_lang)
+                          out_lines.append(f"{prefix}{t_body}")
+                      result = "\n".join(out_lines).strip()
+                      if tgt_lang.startswith("zh") and cjk_ratio(result) < 0.05:
+                          raise RuntimeError(f"{backend} output lacks Chinese characters")
+                      return result, backend
+                  except Exception as exc:
+                      print(f"Backend {backend} failed: {exc}")
+              return "", ""
 
           def try_llm_bilingual(source_text: str, source_kind: str) -> str:
               if not (llm_api_base and llm_api_key):
@@ -365,7 +385,7 @@ jobs:
                           commits = gh_api_get(f"https://api.github.com/repos/{up_owner}/{up_repo}/commits?per_page=8")
                           if isinstance(commits, list) and commits:
                               lines = []
-                              for c in commits[:8]:
+                              for c in commits[:6]:
                                   sha = str(c.get("sha", ""))[:7]
                                   msg = str((c.get("commit") or {}).get("message", "")).splitlines()[0].strip()
                                   if msg and not msg.lower().startswith("merge "):
@@ -413,25 +433,21 @@ jobs:
                       final_changelog = llm_out
                       mode = f"llm:{llm_model}"
                   else:
-                      try:
-                          if cjk_ratio(cleaned) >= 0.25:
-                              zh_part = cleaned
-                              en_part = gtx_translate_multiline(cleaned, "en")
-                          else:
-                              en_part = cleaned
-                              zh_part = gtx_translate_multiline(cleaned, "zh-CN")
-                          if zh_part and en_part and cjk_ratio(zh_part) > 0.05:
-                              final_changelog = (
-                                  f"【中文更新摘要｜v{version}】\n"
-                                  f"{zh_part}\n\n"
-                                  f"【English Release Notes | v{version}】\n"
-                                  f"{en_part}"
-                              )[:14000]
-                              mode = "gtx-bilingual"
-                          else:
-                              raise ValueError("empty or non-CJK translation output")
-                      except Exception as exc:
-                          print(f"GTX translation error: {exc}")
+                      if cjk_ratio(cleaned) >= 0.25:
+                          zh_part = cleaned
+                          en_part, backend = translate_multiline(cleaned, "zh-CN", "en")
+                      else:
+                          en_part = cleaned
+                          zh_part, backend = translate_multiline(cleaned, "en", "zh-CN")
+                      if zh_part and en_part:
+                          final_changelog = (
+                              f"【中文更新摘要｜v{version}】\n"
+                              f"{zh_part}\n\n"
+                              f"【English Release Notes | v{version}】\n"
+                              f"{en_part}"
+                          )[:14000]
+                          mode = f"{backend}-bilingual"
+                      else:
                           final_changelog = (
                               f"【中文更新摘要｜v{version}】\n"
                               f"• 自动双语翻译暂不可用，以下保留上游 v{version} 原始变更说明。\n\n"
@@ -445,7 +461,7 @@ jobs:
           write_output("translation_mode", mode)
           print(f"Translation mode: {mode} | length={len(final_changelog)} chars | need_publish={need_publish}")
           print("=== GENERATED BILINGUAL CHANGELOG PREVIEW ===")
-          print(final_changelog[:2000])
+          print(final_changelog[:2500])
           write_summary(
               f"### Bilingual Changelog (`{mode}`)\n\n"
               f"- Version: `v{version}`\n"
