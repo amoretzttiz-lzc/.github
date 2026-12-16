@@ -10,7 +10,7 @@
 
 | Application | Repository | Latest Release | Updated | Summary |
 | :--- | :--- | :--- | :--- | :--- |
-| **Calends** | [calends-lazycat](https://github.com/amoretzttiz-lzc/calends-lazycat) | [`v1.93.0`](https://github.com/amoretzttiz-lzc/calends-lazycat/releases/tag/v1.93.0) | 2026-12-16 | 自托管订阅账本与续费提醒 |
+| **Calends** | [calends-lazycat](https://github.com/amoretzttiz-lzc/calends-lazycat) | [`v1.93.1`](https://github.com/amoretzttiz-lzc/calends-lazycat/releases/tag/v1.93.1) | 2026-12-16 | 自托管订阅账本与续费提醒 |
 | **Sub Store** | [sub-store-lazycat](https://github.com/amoretzttiz-lzc/sub-store-lazycat) | [`v2.44.52`](https://github.com/amoretzttiz-lzc/sub-store-lazycat/releases/tag/v2.44.52) | 2026-12-16 | 高级代理订阅转换与管理工具 |
 | **changedetection.io** | [changedetection-lazycat](https://github.com/amoretzttiz-lzc/changedetection-lazycat) | [`v0.71.3`](https://github.com/amoretzttiz-lzc/changedetection-lazycat/releases/tag/v0.71.3) | 2026-12-11 | 网页内容变更监控与历史对比 |
 | **Readeck** | [readeck-lazycat](https://github.com/amoretzttiz-lzc/readeck-lazycat) | [`v0.23.6`](https://github.com/amoretzttiz-lzc/readeck-lazycat/releases/tag/v0.23.6) | 2026-12-09 | 开源稍后阅读与网页永久归档 |
@@ -18,6 +18,7 @@
 | **DStatus** | [dstatus-lazycat](https://github.com/amoretzttiz-lzc/dstatus-lazycat) | [`v2.26.15`](https://github.com/amoretzttiz-lzc/dstatus-lazycat/releases/tag/v2.26.15) | 2026-12-16 | 服务器监控与运维面板（OCI 摘要锁定） |
 | **Bichon** | [bichon-lazycat](https://github.com/amoretzttiz-lzc/bichon-lazycat) | [`v2.4.9`](https://github.com/amoretzttiz-lzc/bichon-lazycat/releases/tag/v2.4.9) | 2026-12-12 | Rust 轻量级 IMAP 邮箱归档与全文检索 |
 | **RSSHub** | [rsshub-lazycat](https://github.com/amoretzttiz-lzc/rsshub-lazycat) | [`v2026.12.15`](https://github.com/amoretzttiz-lzc/rsshub-lazycat/releases/tag/v2026.12.15) | 2026-12-15 | 万物皆可 RSS 订阅源生成器（内置 Redis 与 Browserless） |
+| **Mitra** | [mitra-lazycat](https://github.com/amoretzttiz-lzc/mitra-lazycat) | [`v0.9.0`](https://github.com/amoretzttiz-lzc/mitra-lazycat/releases/tag/v0.9.0) | 2026-12-16 | 一体化日历与任务规划（OCI 摘要锁定） |
 
 ---
 
