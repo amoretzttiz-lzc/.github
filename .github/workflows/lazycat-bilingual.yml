@@ -1,0 +1,394 @@
+name: LazyCat Bilingual Auto Build & Release
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: "LazyCat Action 配置文件路径"
+        type: string
+        required: false
+        default: ".github/lazycat-action.yml"
+      dry-run:
+        description: "仅演练计算变更，不修改仓库或创建 Release"
+        type: boolean
+        required: false
+        default: false
+      test-translate:
+        description: "强制测试双语更新说明生成（与 dry-run 联用可演练翻译而不发版）"
+        type: boolean
+        required: false
+        default: false
+      force-publish:
+        description: "即使未检测到版本变更，也执行完整发版/商店对账流程"
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      APPSTORE_URL:
+        required: false
+      APPSTORE_TOKEN:
+        required: false
+      APP_ID:
+        required: false
+      PRIVATE_STORE_GROUP_CODES:
+        required: false
+      TG_BOT_TOKEN:
+        required: false
+      TG_CHAT_ID:
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  models: read
+
+jobs:
+  check:
+    name: Check upstream changes (dry-run)
+    uses: ca-x/lazycat-github-action/.github/workflows/lazycat.yml@v1
+    with:
+      operation: auto
+      config: ${{ inputs.config }}
+      versioned-release-asset: true
+      keep-alive: false
+      dry-run: true
+    secrets:
+      APPSTORE_URL: ${{ secrets.APPSTORE_URL }}
+      APPSTORE_TOKEN: ${{ secrets.APPSTORE_TOKEN }}
+      APP_ID: ${{ secrets.APP_ID }}
+      PRIVATE_STORE_GROUP_CODES: ${{ secrets.PRIVATE_STORE_GROUP_CODES }}
+
+  prepare:
+    name: Prepare bilingual changelog
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      models: read
+    outputs:
+      need-publish: ${{ steps.prep.outputs.need_publish }}
+      changelog: ${{ steps.prep.outputs.changelog }}
+      translation-mode: ${{ steps.prep.outputs.translation_mode }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build bilingual changelog & evaluate publish need
+        id: prep
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CHANGED: ${{ needs.check.outputs.changed }}
+          LICENSE_CHANGED: ${{ needs.check.outputs.license-changed }}
+          VERSION: ${{ needs.check.outputs.version }}
+          RAW_CHANGELOG: ${{ needs.check.outputs.changelog }}
+          IMAGE_RESULTS: ${{ needs.check.outputs.image-results }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          TEST_TRANSLATE: ${{ inputs.test-translate }}
+          FORCE_PUBLISH: ${{ inputs.force-publish }}
+          CONFIG_PATH: ${{ inputs.config }}
+        run: |
+          python3 - <<'PY'
+          import datetime as dt
+          import json
+          import os
+          import pathlib
+          import re
+          import secrets
+          import subprocess
+          import urllib.error
+          import urllib.request
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "")
+          gh_token = os.environ.get("GH_TOKEN", "")
+          changed = os.environ.get("CHANGED", "").lower() == "true"
+          license_changed = os.environ.get("LICENSE_CHANGED", "").lower() == "true"
+          version = (os.environ.get("VERSION") or "").strip()
+          raw_changelog = (os.environ.get("RAW_CHANGELOG") or "").strip()
+          image_results_raw = (os.environ.get("IMAGE_RESULTS") or "").strip()
+          dry_run = os.environ.get("DRY_RUN", "").lower() == "true"
+          test_translate = os.environ.get("TEST_TRANSLATE", "").lower() == "true"
+          force_publish = os.environ.get("FORCE_PUBLISH", "").lower() == "true"
+          config_path = os.environ.get("CONFIG_PATH") or ".github/lazycat-action.yml"
+
+          def write_output(key: str, value: str) -> None:
+              out_file = os.environ["GITHUB_OUTPUT"]
+              delim = f"EOF_{secrets.token_hex(12)}"
+              while delim in value:
+                  delim = f"EOF_{secrets.token_hex(12)}"
+              with open(out_file, "a", encoding="utf-8") as fh:
+                  fh.write(f"{key}<<{delim}\n{value}\n{delim}\n")
+
+          def write_summary(md: str) -> None:
+              summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as fh:
+                      fh.write(md + "\n")
+
+          # Check if keep-alive refresh is due (>= 40 days since last commit touching keep-alive file)
+          need_keep_alive = False
+          keep_alive_file = pathlib.Path(".github/lazycat-keep-alive.txt")
+          if not keep_alive_file.exists():
+              need_keep_alive = True
+          else:
+              try:
+                  ts = subprocess.check_output(
+                      ["git", "log", "-1", "--format=%ct", "--", str(keep_alive_file)],
+                      text=True,
+                  ).strip()
+                  if ts:
+                      age_days = (dt.datetime.now(dt.timezone.utc).timestamp() - int(ts)) / 86400.0
+                      if age_days >= 40:
+                          need_keep_alive = True
+              except Exception:
+                  pass
+
+          need_publish = (not dry_run) and (changed or license_changed or need_keep_alive or force_publish)
+
+          if not changed and not test_translate:
+              write_output("need_publish", "true" if need_publish else "false")
+              write_output("changelog", "")
+              write_output("translation_mode", "skipped-no-change")
+              write_summary(
+                  f"### Bilingual Changelog\n\n- `changed`: `{changed}`\n- `need_keep_alive`: `{need_keep_alive}`\n- `need_publish`: `{need_publish}`\n- Translation skipped (no new version)."
+              )
+              raise SystemExit(0)
+
+          # Read lightweight metadata from package.yml & config
+          pkg_text = pathlib.Path("package.yml").read_text(encoding="utf-8") if pathlib.Path("package.yml").exists() else ""
+          cfg_text = pathlib.Path(config_path).read_text(encoding="utf-8") if pathlib.Path(config_path).exists() else ""
+
+          def extract_yaml_scalar(text: str, key: str) -> str:
+              m = re.search(rf"^\s*{re.escape(key)}\s*:\s*['\"]?([^'\"\n#]+?)['\"]?\s*$", text, re.M)
+              return m.group(1).strip() if m else ""
+
+          app_name = extract_yaml_scalar(pkg_text, "name") or repo.split("/")[-1]
+          homepage = extract_yaml_scalar(pkg_text, "homepage")
+          if not version:
+              version = extract_yaml_scalar(pkg_text, "version") or "latest"
+
+          # For test-translate on a no-op repo, pull latest GitHub release body if raw_changelog is empty or generic
+          def is_generic_placeholder(text: str) -> bool:
+              t = text.strip()
+              return (not t) or bool(re.fullmatch(r"Release\s+v?[0-9A-Za-z._-]+", t, re.I))
+
+          def gh_api_get(url: str):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {gh_token}",
+                      "User-Agent": "amoretzttiz-lzc-bilingual/1.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          if test_translate and is_generic_placeholder(raw_changelog) and repo:
+              try:
+                  rel = gh_api_get(f"https://api.github.com/repos/{repo}/releases/latest")
+                  body = (rel.get("body") or "").strip()
+                  if body:
+                      raw_changelog = body
+                      if rel.get("tag_name"):
+                          version = str(rel["tag_name"]).lstrip("v")
+              except Exception as exc:
+                  print(f"Note: could not load latest release for test-translate: {exc}")
+
+          # Already bilingual?
+          if "【中文更新摘要" in raw_changelog and "【English" in raw_changelog:
+              final_changelog = raw_changelog
+              mode = "already-bilingual"
+          else:
+              # If upstream changelog is generic/empty, try fetching recent upstream GitHub commits if homepage is github.com
+              upstream_context = raw_changelog
+              upstream_commit_notes = ""
+              if is_generic_placeholder(raw_changelog) and homepage:
+                  gh_match = re.match(r"https?://github\.com/([^/\s]+)/([^/\s#?]+)", homepage)
+                  if gh_match:
+                      up_owner, up_repo = gh_match.group(1), gh_match.group(2).removesuffix(".git")
+                      try:
+                          commits = gh_api_get(f"https://api.github.com/repos/{up_owner}/{up_repo}/commits?per_page=12")
+                          if isinstance(commits, list) and commits:
+                              lines = []
+                              for c in commits[:10]:
+                                  sha = str(c.get("sha", ""))[:7]
+                                  msg = str((c.get("commit") or {}).get("message", "")).splitlines()[0].strip()
+                                  date = str(((c.get("commit") or {}).get("author") or {}).get("date", ""))[:10]
+                                  if msg:
+                                      lines.append(f"- [{date}] {msg} ({sha})")
+                              upstream_commit_notes = "\n".join(lines)
+                      except Exception as exc:
+                          print(f"Note: upstream commit lookup failed for {up_owner}/{up_repo}: {exc}")
+
+              # Extract image source / digest hint for placeholder fallback
+              img_source = ""
+              img_digest = ""
+              try:
+                  if image_results_raw:
+                      imgs = json.loads(image_results_raw)
+                      if isinstance(imgs, list) and imgs:
+                          img_source = str(imgs[0].get("source") or imgs[0].get("target") or "")
+                          img_digest = str(imgs[0].get("digest") or "")
+              except Exception:
+                  pass
+              if not img_source:
+                  img_source = extract_yaml_scalar(cfg_text, "source")
+
+              if is_generic_placeholder(raw_changelog) and not upstream_commit_notes:
+                  # Closed-source / non-GitHub digest or tag sync (e.g. DStatus, Readeck)
+                  digest_suffix_zh = f"（摘要 `{img_digest[:19]}`）" if img_digest else ""
+                  digest_suffix_en = f" ({img_digest[:19]})" if img_digest else ""
+                  if "digest" in cfg_text or "stable" in cfg_text:
+                      final_changelog = (
+                          f"【中文更新摘要｜v{version}】\n"
+                          f"• 镜像摘要锁定追更：检测到上游 {img_source or app_name} 发布新镜像摘要{digest_suffix_zh}并自动完成打包上架（上游未公开逐版文字变更说明）。\n\n"
+                          f"【English Release Notes | v{version}】\n"
+                          f"• OCI digest-pinned update: Packaged newly published upstream digest of {img_source or app_name}{digest_suffix_en} (no upstream text release notes published)."
+                      )
+                  else:
+                      final_changelog = (
+                          f"【中文更新摘要｜v{version}】\n"
+                          f"• 上游版本同步：自动同步上游镜像 {img_source or app_name} 至 v{version} 并完成打包上架（上游未附带文字变更说明）。\n\n"
+                          f"【English Release Notes | v{version}】\n"
+                          f"• Upstream version sync: Automatically updated and packaged {img_source or app_name} to v{version} (no upstream release notes provided)."
+                      )
+                  mode = "structured-no-notes"
+              else:
+                  source_text = upstream_commit_notes if is_generic_placeholder(raw_changelog) else raw_changelog
+                  source_kind = "upstream recent git commits" if is_generic_placeholder(raw_changelog) else "upstream release notes"
+                  # Truncate overly huge release notes to stay cleanly within model context
+                  trimmed_source = source_text[:10000]
+
+                  system_prompt = (
+                      "You are a precise release-notes translator and summarizer for a self-hosted software app store. "
+                      "Output ONLY plain text (no markdown code fences, no HTML tags). "
+                      "Format strictly with two sections:\n"
+                      f"【中文更新摘要｜v{version}】\n"
+                      "<Concise, faithful Simplified Chinese summary: 1 short lead sentence if helpful, then 2-6 bullet points starting with '• ' covering real new features, fixes, security, and performance changes. Keep PR/issue/CVE/commit IDs accurate. Never invent changes not in the input.>\n\n"
+                      f"【English Release Notes | v{version}】\n"
+                      "<Concise, faithful English summary with bullet points starting with '• ' preserving key PR/issue/CVE/commit IDs.>"
+                  )
+                  user_prompt = (
+                      f"Application: {app_name}\n"
+                      f"Version: v{version}\n"
+                      f"Input type: {source_kind}\n\n"
+                      f"Source content:\n{trimmed_source}"
+                  )
+
+                  translated = ""
+                  used_model = ""
+                  for model_id in ("openai/gpt-4.1-mini", "openai/gpt-4o-mini"):
+                      payload = json.dumps({
+                          "model": model_id,
+                          "temperature": 0.2,
+                          "max_tokens": 1400,
+                          "messages": [
+                              {"role": "system", "content": system_prompt},
+                              {"role": "user", "content": user_prompt},
+                          ],
+                      }).encode("utf-8")
+                      req = urllib.request.Request(
+                          "https://models.github.ai/inference/chat/completions",
+                          data=payload,
+                          method="POST",
+                          headers={
+                              "Accept": "application/vnd.github+json",
+                              "Authorization": f"Bearer {gh_token}",
+                              "Content-Type": "application/json",
+                              "X-GitHub-Api-Version": "2022-11-28",
+                          },
+                      )
+                      try:
+                          with urllib.request.urlopen(req, timeout=45) as resp:
+                              data = json.loads(resp.read().decode("utf-8"))
+                              content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                              if (
+                                  content
+                                  and "【中文更新摘要" in content
+                                  and "【English" in content
+                                  and re.search(r"[\u4e00-\u9fff]", content)
+                              ):
+                                  translated = content
+                                  used_model = model_id
+                                  break
+                              print(f"Model {model_id} output failed format validation, trying fallback.")
+                      except urllib.error.HTTPError as exc:
+                          err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                          print(f"GitHub Models HTTP {exc.code} for {model_id}: {err_body}")
+                      except Exception as exc:
+                          print(f"GitHub Models error for {model_id}: {exc}")
+
+                  if translated:
+                      # Cap safely well below 64 KiB action limit
+                      final_changelog = translated[:14000]
+                      mode = f"github-models:{used_model}"
+                  else:
+                      # Graceful fallback: never break release publishing
+                      fallback_body = trimmed_source[:8000]
+                      final_changelog = (
+                          f"【中文更新摘要｜v{version}】\n"
+                          f"• 自动双语翻译暂不可用，以下保留上游 v{version} 原始变更说明。\n\n"
+                          f"【English Release Notes | v{version}】\n"
+                          f"{fallback_body}"
+                      )
+                      mode = "fallback-original"
+
+          write_output("need_publish", "true" if need_publish else "false")
+          write_output("changelog", final_changelog)
+          write_output("translation_mode", mode)
+          print(f"Translation mode: {mode} | length={len(final_changelog)} chars | need_publish={need_publish}")
+          write_summary(
+              f"### Bilingual Changelog (`{mode}`)\n\n"
+              f"- Version: `v{version}`\n"
+              f"- Changed: `{changed}` | Need publish: `{need_publish}`\n\n"
+              f"```text\n{final_changelog[:4000]}\n```"
+          )
+          PY
+
+  publish:
+    name: Build, Release & Publish
+    needs: [check, prepare]
+    if: ${{ !inputs.dry-run && needs.prepare.outputs.need-publish == 'true' }}
+    uses: ca-x/lazycat-github-action/.github/workflows/lazycat.yml@v1
+    with:
+      operation: auto
+      config: ${{ inputs.config }}
+      versioned-release-asset: true
+      keep-alive: true
+      dry-run: false
+      changelog: ${{ needs.check.outputs.changed == 'true' && needs.prepare.outputs.changelog || '' }}
+    secrets:
+      APPSTORE_URL: ${{ secrets.APPSTORE_URL }}
+      APPSTORE_TOKEN: ${{ secrets.APPSTORE_TOKEN }}
+      APP_ID: ${{ secrets.APP_ID }}
+      PRIVATE_STORE_GROUP_CODES: ${{ secrets.PRIVATE_STORE_GROUP_CODES }}
+
+  notify-failure:
+    name: Notify failure
+    needs: [check, prepare, publish]
+    if: ${{ always() && !inputs.dry-run && (needs.check.result == 'failure' || needs.prepare.result == 'failure' || needs.publish.result == 'failure') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Send Telegram failure alert
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+        run: |
+          if [ -z "${TG_BOT_TOKEN:-}" ] || [ -z "${TG_CHAT_ID:-}" ]; then
+            echo "Telegram alert secrets not configured, skipping."
+            exit 0
+          fi
+          RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          MSG=$(printf '🚨 LazyCat CI 构建失败\n\n仓库：%s\n工作流：%s\n触发：%s\n分支：%s\n日志：%s' \
+            "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW" "$GITHUB_EVENT_NAME" "$GITHUB_REF_NAME" "$RUN_URL")
+          printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TG_BOT_TOKEN" | \
+            curl -fsS --retry 3 --retry-delay 2 -K - \
+              -X POST \
+              -d "chat_id=${TG_CHAT_ID}" \
+              -d "disable_web_page_preview=true" \
+              --data-urlencode "text=${MSG}" >/dev/null
