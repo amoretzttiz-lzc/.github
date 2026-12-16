@@ -36,11 +36,16 @@ on:
         required: false
       TG_CHAT_ID:
         required: false
+      LLM_API_BASE:
+        required: false
+      LLM_API_KEY:
+        required: false
+      LLM_MODEL:
+        required: false
 
 permissions:
   contents: write
   pull-requests: write
-  models: read
 
 jobs:
   check:
@@ -64,7 +69,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      models: read
     outputs:
       need-publish: ${{ steps.prep.outputs.need_publish }}
       changelog: ${{ steps.prep.outputs.changelog }}
@@ -89,6 +93,9 @@ jobs:
           TEST_TRANSLATE: ${{ inputs.test-translate }}
           FORCE_PUBLISH: ${{ inputs.force-publish }}
           CONFIG_PATH: ${{ inputs.config }}
+          LLM_API_BASE: ${{ secrets.LLM_API_BASE }}
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
         run: |
           python3 - <<'PY'
           import datetime as dt
@@ -99,6 +106,7 @@ jobs:
           import secrets
           import subprocess
           import urllib.error
+          import urllib.parse
           import urllib.request
 
           repo = os.environ.get("GITHUB_REPOSITORY", "")
@@ -112,6 +120,9 @@ jobs:
           test_translate = os.environ.get("TEST_TRANSLATE", "").lower() == "true"
           force_publish = os.environ.get("FORCE_PUBLISH", "").lower() == "true"
           config_path = os.environ.get("CONFIG_PATH") or ".github/lazycat-action.yml"
+          llm_api_base = (os.environ.get("LLM_API_BASE") or "").strip().rstrip("/")
+          llm_api_key = (os.environ.get("LLM_API_KEY") or "").strip()
+          llm_model = (os.environ.get("LLM_MODEL") or "gpt-4o-mini").strip()
 
           def write_output(key: str, value: str) -> None:
               out_file = os.environ["GITHUB_OUTPUT"]
@@ -127,7 +138,7 @@ jobs:
                   with open(summary_path, "a", encoding="utf-8") as fh:
                       fh.write(md + "\n")
 
-          # Check if keep-alive refresh is due (>= 40 days since last commit touching keep-alive file)
+          # Check keep-alive freshness (>= 40 days)
           need_keep_alive = False
           keep_alive_file = pathlib.Path(".github/lazycat-keep-alive.txt")
           if not keep_alive_file.exists():
@@ -156,7 +167,6 @@ jobs:
               )
               raise SystemExit(0)
 
-          # Read lightweight metadata from package.yml & config
           pkg_text = pathlib.Path("package.yml").read_text(encoding="utf-8") if pathlib.Path("package.yml").exists() else ""
           cfg_text = pathlib.Path(config_path).read_text(encoding="utf-8") if pathlib.Path(config_path).exists() else ""
 
@@ -169,7 +179,6 @@ jobs:
           if not version:
               version = extract_yaml_scalar(pkg_text, "version") or "latest"
 
-          # For test-translate on a no-op repo, pull latest GitHub release body if raw_changelog is empty or generic
           def is_generic_placeholder(text: str) -> bool:
               t = text.strip()
               return (not t) or bool(re.fullmatch(r"Release\s+v?[0-9A-Za-z._-]+", t, re.I))
@@ -197,56 +206,196 @@ jobs:
               except Exception as exc:
                   print(f"Note: could not load latest release for test-translate: {exc}")
 
-          # Already bilingual?
+          def clean_release_notes(text: str) -> str:
+              # Remove fenced code blocks (typically docker pull boilerplate)
+              text = re.sub(r"```[\s\S]*?```", "", text)
+              # Drop trailing boilerplate sections like ## Images / ## New Contributors
+              text = re.split(r"(?im)^##+\s*(?:Images|New Contributors|Docker|Installation)\b", text)[0]
+              # Drop HTML tags like <small>...</small>
+              text = re.sub(r"</?[a-zA-Z][^>]*>", "", text)
+              # Convert markdown links [label](url) -> label (keep #PR or short refs readable)
+              text = re.sub(r"\[([^\]]+)\]\((https?://[^)]+)\)", r"\1", text)
+              # Strip bold/code markdown ticks for clean plain-text store display
+              text = re.sub(r"\*\*([^*]+)\*\*", r"\1", text)
+              text = text.replace("`", "")
+              lines = []
+              for raw_line in text.splitlines():
+                  line = raw_line.rstrip()
+                  stripped = line.strip()
+                  if not stripped:
+                      if lines and lines[-1] != "":
+                          lines.append("")
+                      continue
+                  # Skip bare Full Changelog footer lines if followed by nothing useful
+                  if stripped.startswith("Full Changelog:"):
+                      continue
+                  # Normalize headings & bullets
+                  if re.match(r"^#{1,6}\s+", stripped):
+                      heading = re.sub(r"^#{1,6}\s+", "", stripped).strip()
+                      if heading.lower() in ("highlights", "what's changed", "release note", "release notes"):
+                          continue
+                      if lines and lines[-1] != "":
+                          lines.append("")
+                      lines.append(f"【{heading}】")
+                  elif re.match(r"^\s*[-*•]\s+", line):
+                      indent = "  " if len(line) - len(line.lstrip()) >= 2 else ""
+                      item = re.sub(r"^\s*[-*•]\s+", "", line).strip()
+                      lines.append(f"{indent}• {item}")
+                  else:
+                      lines.append(stripped)
+              cleaned = "\n".join(lines).strip()
+              # Collapse excessive blank lines
+              cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+              return cleaned[:5500]
+
+          def cjk_ratio(text: str) -> float:
+              letters = re.findall(r"[A-Za-z\u4e00-\u9fff]", text)
+              if not letters:
+                  return 0.0
+              cjk = sum(1 for ch in letters if "\u4e00" <= ch <= "\u9fff")
+              return cjk / len(letters)
+
+          def gtx_translate_chunk(chunk: str, target_lang: str) -> str:
+              params = urllib.parse.urlencode({
+                  "client": "gtx",
+                  "sl": "auto",
+                  "tl": target_lang,
+                  "dt": "t",
+                  "q": chunk,
+              })
+              url = f"https://translate.googleapis.com/translate_a/single?{params}"
+              req = urllib.request.Request(
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0"},
+              )
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  data = json.loads(resp.read().decode("utf-8"))
+              return "".join(seg[0] for seg in (data[0] or []) if seg and seg[0]).strip()
+
+          def gtx_translate_multiline(text: str, target_lang: str) -> str:
+              # Translate in line-preserving batches (<= 1600 chars per request)
+              lines = text.splitlines()
+              out_lines: list[str] = []
+              batch: list[tuple[str, str]] = []
+              batch_len = 0
+
+              def flush_batch() -> None:
+                  nonlocal batch, batch_len
+                  if not batch:
+                      return
+                  joined = "\n".join(item[1] for item in batch)
+                  translated = gtx_translate_chunk(joined, target_lang)
+                  t_lines = translated.splitlines()
+                  if len(t_lines) == len(batch):
+                      for (prefix, _), t_line in zip(batch, t_lines):
+                          out_lines.append(f"{prefix}{t_line.strip()}")
+                  else:
+                      # Fallback: translate individually to keep bullet structure exact
+                      for prefix, body in batch:
+                          if not body:
+                              out_lines.append("")
+                          else:
+                              out_lines.append(f"{prefix}{gtx_translate_chunk(body, target_lang)}")
+                  batch = []
+                  batch_len = 0
+
+              for line in lines:
+                  if not line.strip():
+                      flush_batch()
+                      out_lines.append("")
+                      continue
+                  m = re.match(r"^(\s*•\s+)(.*)$", line)
+                  prefix, body = (m.group(1), m.group(2).strip()) if m else ("", line.strip())
+                  if batch and batch_len + len(body) + 1 > 1500:
+                      flush_batch()
+                  batch.append((prefix, body))
+                  batch_len += len(body) + 1
+              flush_batch()
+              return "\n".join(out_lines).strip()
+
+          def try_llm_bilingual(source_text: str, source_kind: str) -> str:
+              if not (llm_api_base and llm_api_key):
+                  return ""
+              system_prompt = (
+                  "You are a precise release-notes translator for a self-hosted app store. "
+                  "Output ONLY plain text (no markdown code fences, no HTML tags) with strictly two sections:\n"
+                  f"【中文更新摘要｜v{version}】\n"
+                  "<Concise Simplified Chinese summary with 2-6 bullets starting with '• ', faithful to the source.>\n\n"
+                  f"【English Release Notes | v{version}】\n"
+                  "<Concise English summary with bullets starting with '• ' preserving PR/issue/CVE IDs.>"
+              )
+              payload = json.dumps({
+                  "model": llm_model,
+                  "temperature": 0.2,
+                  "max_tokens": 1400,
+                  "messages": [
+                      {"role": "system", "content": system_prompt},
+                      {"role": "user", "content": f"App: {app_name}\nVersion: v{version}\nKind: {source_kind}\n\n{source_text[:9000]}"},
+                  ],
+              }).encode("utf-8")
+              req = urllib.request.Request(
+                  f"{llm_api_base}/chat/completions",
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {llm_api_key}",
+                      "Content-Type": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=45) as resp:
+                      data = json.loads(resp.read().decode("utf-8"))
+                      content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                      if content and "【中文更新摘要" in content and "【English" in content and cjk_ratio(content) > 0.05:
+                          return content[:14000]
+              except Exception as exc:
+                  print(f"Optional LLM translation error: {exc}")
+              return ""
+
           if "【中文更新摘要" in raw_changelog and "【English" in raw_changelog:
               final_changelog = raw_changelog
               mode = "already-bilingual"
           else:
-              # If upstream changelog is generic/empty, try fetching recent upstream GitHub commits if homepage is github.com
-              upstream_context = raw_changelog
               upstream_commit_notes = ""
               if is_generic_placeholder(raw_changelog) and homepage:
                   gh_match = re.match(r"https?://github\.com/([^/\s]+)/([^/\s#?]+)", homepage)
                   if gh_match:
                       up_owner, up_repo = gh_match.group(1), gh_match.group(2).removesuffix(".git")
                       try:
-                          commits = gh_api_get(f"https://api.github.com/repos/{up_owner}/{up_repo}/commits?per_page=12")
+                          commits = gh_api_get(f"https://api.github.com/repos/{up_owner}/{up_repo}/commits?per_page=8")
                           if isinstance(commits, list) and commits:
                               lines = []
-                              for c in commits[:10]:
+                              for c in commits[:8]:
                                   sha = str(c.get("sha", ""))[:7]
                                   msg = str((c.get("commit") or {}).get("message", "")).splitlines()[0].strip()
-                                  date = str(((c.get("commit") or {}).get("author") or {}).get("date", ""))[:10]
-                                  if msg:
-                                      lines.append(f"- [{date}] {msg} ({sha})")
+                                  if msg and not msg.lower().startswith("merge "):
+                                      lines.append(f"• {msg} ({sha})")
                               upstream_commit_notes = "\n".join(lines)
                       except Exception as exc:
                           print(f"Note: upstream commit lookup failed for {up_owner}/{up_repo}: {exc}")
 
-              # Extract image source / digest hint for placeholder fallback
               img_source = ""
               img_digest = ""
               try:
                   if image_results_raw:
                       imgs = json.loads(image_results_raw)
                       if isinstance(imgs, list) and imgs:
-                          img_source = str(imgs[0].get("source") or imgs[0].get("target") or "")
-                          img_digest = str(imgs[0].get("digest") or "")
+                          img_source = str(imgs[0].get("sourceRef") or imgs[0].get("source") or "")
+                          img_digest = str(imgs[0].get("sourceDigest") or imgs[0].get("digest") or "")
               except Exception:
                   pass
               if not img_source:
                   img_source = extract_yaml_scalar(cfg_text, "source")
 
               if is_generic_placeholder(raw_changelog) and not upstream_commit_notes:
-                  # Closed-source / non-GitHub digest or tag sync (e.g. DStatus, Readeck)
-                  digest_suffix_zh = f"（摘要 `{img_digest[:19]}`）" if img_digest else ""
-                  digest_suffix_en = f" ({img_digest[:19]})" if img_digest else ""
+                  digest_zh = f"（摘要 {img_digest[:19]}）" if img_digest else ""
+                  digest_en = f" ({img_digest[:19]})" if img_digest else ""
                   if "digest" in cfg_text or "stable" in cfg_text:
                       final_changelog = (
                           f"【中文更新摘要｜v{version}】\n"
-                          f"• 镜像摘要锁定追更：检测到上游 {img_source or app_name} 发布新镜像摘要{digest_suffix_zh}并自动完成打包上架（上游未公开逐版文字变更说明）。\n\n"
+                          f"• 镜像摘要锁定追更：检测到上游 {img_source or app_name} 发布新镜像摘要{digest_zh}并自动完成打包上架（上游未公开逐版文字变更说明）。\n\n"
                           f"【English Release Notes | v{version}】\n"
-                          f"• OCI digest-pinned update: Packaged newly published upstream digest of {img_source or app_name}{digest_suffix_en} (no upstream text release notes published)."
+                          f"• OCI digest-pinned update: Packaged newly published upstream digest of {img_source or app_name}{digest_en} (no upstream text release notes published)."
                       )
                   else:
                       final_changelog = (
@@ -257,89 +406,46 @@ jobs:
                       )
                   mode = "structured-no-notes"
               else:
-                  source_text = upstream_commit_notes if is_generic_placeholder(raw_changelog) else raw_changelog
-                  source_kind = "upstream recent git commits" if is_generic_placeholder(raw_changelog) else "upstream release notes"
-                  # Truncate overly huge release notes to stay cleanly within model context
-                  trimmed_source = source_text[:10000]
-
-                  system_prompt = (
-                      "You are a precise release-notes translator and summarizer for a self-hosted software app store. "
-                      "Output ONLY plain text (no markdown code fences, no HTML tags). "
-                      "Format strictly with two sections:\n"
-                      f"【中文更新摘要｜v{version}】\n"
-                      "<Concise, faithful Simplified Chinese summary: 1 short lead sentence if helpful, then 2-6 bullet points starting with '• ' covering real new features, fixes, security, and performance changes. Keep PR/issue/CVE/commit IDs accurate. Never invent changes not in the input.>\n\n"
-                      f"【English Release Notes | v{version}】\n"
-                      "<Concise, faithful English summary with bullet points starting with '• ' preserving key PR/issue/CVE/commit IDs.>"
-                  )
-                  user_prompt = (
-                      f"Application: {app_name}\n"
-                      f"Version: v{version}\n"
-                      f"Input type: {source_kind}\n\n"
-                      f"Source content:\n{trimmed_source}"
-                  )
-
-                  translated = ""
-                  used_model = ""
-                  for model_id in ("openai/gpt-4.1-mini", "openai/gpt-4o-mini"):
-                      payload = json.dumps({
-                          "model": model_id,
-                          "temperature": 0.2,
-                          "max_tokens": 1400,
-                          "messages": [
-                              {"role": "system", "content": system_prompt},
-                              {"role": "user", "content": user_prompt},
-                          ],
-                      }).encode("utf-8")
-                      req = urllib.request.Request(
-                          "https://models.github.ai/inference/chat/completions",
-                          data=payload,
-                          method="POST",
-                          headers={
-                              "Accept": "application/vnd.github+json",
-                              "Authorization": f"Bearer {gh_token}",
-                              "Content-Type": "application/json",
-                              "X-GitHub-Api-Version": "2022-11-28",
-                          },
-                      )
-                      try:
-                          with urllib.request.urlopen(req, timeout=45) as resp:
-                              data = json.loads(resp.read().decode("utf-8"))
-                              content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                              if (
-                                  content
-                                  and "【中文更新摘要" in content
-                                  and "【English" in content
-                                  and re.search(r"[\u4e00-\u9fff]", content)
-                              ):
-                                  translated = content
-                                  used_model = model_id
-                                  break
-                              print(f"Model {model_id} output failed format validation, trying fallback.")
-                      except urllib.error.HTTPError as exc:
-                          err_body = exc.read().decode("utf-8", errors="replace")[:300]
-                          print(f"GitHub Models HTTP {exc.code} for {model_id}: {err_body}")
-                      except Exception as exc:
-                          print(f"GitHub Models error for {model_id}: {exc}")
-
-                  if translated:
-                      # Cap safely well below 64 KiB action limit
-                      final_changelog = translated[:14000]
-                      mode = f"github-models:{used_model}"
+                  source_kind = "upstream recent commits" if is_generic_placeholder(raw_changelog) else "upstream release notes"
+                  cleaned = upstream_commit_notes if is_generic_placeholder(raw_changelog) else clean_release_notes(raw_changelog)
+                  llm_out = try_llm_bilingual(cleaned, source_kind)
+                  if llm_out:
+                      final_changelog = llm_out
+                      mode = f"llm:{llm_model}"
                   else:
-                      # Graceful fallback: never break release publishing
-                      fallback_body = trimmed_source[:8000]
-                      final_changelog = (
-                          f"【中文更新摘要｜v{version}】\n"
-                          f"• 自动双语翻译暂不可用，以下保留上游 v{version} 原始变更说明。\n\n"
-                          f"【English Release Notes | v{version}】\n"
-                          f"{fallback_body}"
-                      )
-                      mode = "fallback-original"
+                      try:
+                          if cjk_ratio(cleaned) >= 0.25:
+                              zh_part = cleaned
+                              en_part = gtx_translate_multiline(cleaned, "en")
+                          else:
+                              en_part = cleaned
+                              zh_part = gtx_translate_multiline(cleaned, "zh-CN")
+                          if zh_part and en_part and cjk_ratio(zh_part) > 0.05:
+                              final_changelog = (
+                                  f"【中文更新摘要｜v{version}】\n"
+                                  f"{zh_part}\n\n"
+                                  f"【English Release Notes | v{version}】\n"
+                                  f"{en_part}"
+                              )[:14000]
+                              mode = "gtx-bilingual"
+                          else:
+                              raise ValueError("empty or non-CJK translation output")
+                      except Exception as exc:
+                          print(f"GTX translation error: {exc}")
+                          final_changelog = (
+                              f"【中文更新摘要｜v{version}】\n"
+                              f"• 自动双语翻译暂不可用，以下保留上游 v{version} 原始变更说明。\n\n"
+                              f"【English Release Notes | v{version}】\n"
+                              f"{cleaned[:8000]}"
+                          )
+                          mode = "fallback-original"
 
           write_output("need_publish", "true" if need_publish else "false")
           write_output("changelog", final_changelog)
           write_output("translation_mode", mode)
           print(f"Translation mode: {mode} | length={len(final_changelog)} chars | need_publish={need_publish}")
+          print("=== GENERATED BILINGUAL CHANGELOG PREVIEW ===")
+          print(final_changelog[:2000])
           write_summary(
               f"### Bilingual Changelog (`{mode}`)\n\n"
               f"- Version: `v{version}`\n"
