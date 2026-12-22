@@ -16,7 +16,7 @@
 | **Readeck** | [readeck-lazycat](https://github.com/amoretzttiz-lzc/readeck-lazycat) | [`v0.23.6`](https://github.com/amoretzttiz-lzc/readeck-lazycat/releases/tag/v0.23.6) | 2026-12-09 | 开源稍后阅读与网页永久归档 |
 | **Ignis** | [ignis-lazycat](https://github.com/amoretzttiz-lzc/ignis-lazycat) | [`v0.9.1`](https://github.com/amoretzttiz-lzc/ignis-lazycat/releases/tag/v0.9.1) | 2026-12-09 | Obsidian 自托管 Web 工作台 |
 | **DStatus** | [dstatus-lazycat](https://github.com/amoretzttiz-lzc/dstatus-lazycat) | [`v2.26.17`](https://github.com/amoretzttiz-lzc/dstatus-lazycat/releases/tag/v2.26.17) | 2026-12-18 | 服务器监控与运维面板（OCI 摘要锁定） |
-| **Bichon** | [bichon-lazycat](https://github.com/amoretzttiz-lzc/bichon-lazycat) | [`v2.4.9`](https://github.com/amoretzttiz-lzc/bichon-lazycat/releases/tag/v2.4.9) | 2026-12-12 | Rust 轻量级 IMAP 邮箱归档与全文检索 |
+| **Bichon** | [bichon-lazycat](https://github.com/amoretzttiz-lzc/bichon-lazycat) | [`v2.4.10`](https://github.com/amoretzttiz-lzc/bichon-lazycat/releases/tag/v2.4.10) | 2026-12-22 | Rust 轻量级 IMAP 邮箱归档与全文检索 |
 | **RSSHub** | [rsshub-lazycat](https://github.com/amoretzttiz-lzc/rsshub-lazycat) | [`v2026.12.20`](https://github.com/amoretzttiz-lzc/rsshub-lazycat/releases/tag/v2026.12.20) | 2026-12-21 | 万物皆可 RSS 订阅源生成器（内置 Redis 与 Browserless） |
 | **Mitra** | [mitra-lazycat](https://github.com/amoretzttiz-lzc/mitra-lazycat) | [`v0.9.0`](https://github.com/amoretzttiz-lzc/mitra-lazycat/releases/tag/v0.9.0) | 2026-12-16 | 一体化日历与任务规划（OCI 摘要锁定） |
 
@@ -24,6 +24,6 @@
 
 <p align="center">
   <samp>
-    Open-source packaging shells only · No private credentials or personal domains · Maintained by <a href="https://github.com/Amoretzttiz">@Amoretzttiz</a> · Auto-updated 2026-12-21 UTC
+    Open-source packaging shells only · No private credentials or personal domains · Maintained by <a href="https://github.com/Amoretzttiz">@Amoretzttiz</a> · Auto-updated 2026-12-22 UTC
   </samp>
 </p>
