@@ -24,6 +24,6 @@
 
 <p align="center">
   <samp>
-    Open-source packaging shells only · No private credentials or personal domains · Maintained by <a href="https://github.com/Amoretzttiz">@Amoretzttiz</a> · Auto-updated 2026-12-25 UTC
+    Open-source packaging shells only · No private credentials or personal domains · Maintained by <a href="https://github.com/Amoretzttiz">@Amoretzttiz</a> · Auto-updated 2026-12-26 UTC
   </samp>
 </p>
